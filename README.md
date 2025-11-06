@@ -1,1 +1,2 @@
-# part1
+# assignment 4
+to test this project initialize glad, glfw and configure properties (include, lib, additional dependencies)
