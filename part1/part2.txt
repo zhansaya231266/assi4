@@ -1,0 +1,612 @@
+#include <iostream>
+#include <vector>
+#include <cmath>
+#include <glad/glad.h>
+#include <GLFW/glfw3.h>
+
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
+
+int G_TessellationN = 12;
+
+glm::vec3 G_ControlPoints[4][4] = {
+    // V=0
+    { { -1.0f, 0.0f, -1.0f }, { -0.5f, 0.5f, -1.0f }, { 0.5f, 0.5f, -1.0f }, { 1.0f, 0.0f, -1.0f } },
+    // V=1
+    { { -1.0f, 0.5f, -0.5f }, { -0.5f, 1.0f, -0.5f }, { 0.5f, 1.0f, -0.5f }, { 1.0f, 0.5f, -0.5f } },
+    // V=2
+    { { -1.0f, 0.5f, 0.5f },  { -0.5f, 1.0f, 0.5f },  { 0.5f, 1.0f, 0.5f },  { 1.0f, 0.5f, 0.5f } },
+    // V=3
+    { { -1.0f, 0.0f, 1.0f },  { -0.5f, 0.5f, 1.0f },  { 0.5f, 0.5f, 1.0f },  { 1.0f, 0.0f, 1.0f } }
+};
+
+int G_SelectedPointIndex = 0;
+
+unsigned int G_PatchVAO, G_ControlPointsVAO;
+unsigned int G_PatchVBO, G_ControlPointsVBO;
+unsigned int G_ShaderID;
+unsigned int G_AxesVAO;
+unsigned int G_TextureID; 
+
+std::vector<float> G_PatchData;
+std::vector<float> G_ControlPointsData;
+
+glm::vec3 G_CameraPos = glm::vec3(4.0f, 3.0f, 5.0f);
+glm::vec3 G_CameraTarget = glm::vec3(0.0f, 0.5f, 0.0f);
+float G_CameraRadius = 6.0f;
+float G_CameraAngleX = glm::radians(-30.0f);
+float G_CameraAngleY = glm::radians(45.0f);
+float G_CameraSpeed = 0.05f;
+float G_Sensitivity = 0.01f;
+double G_LastX, G_LastY;
+bool G_FirstMouse = true;
+
+// Texture constants
+const int G_TEX_WIDTH = 64;
+const int G_TEX_HEIGHT = 64;
+
+
+// Shaders
+const char* G_VertexShaderSource = R"glsl(
+#version 330 core
+// Loc 0: Position, Loc 1: Normal, Loc 2: TexCoord
+layout (location = 0) in vec3 aPos;
+layout (location = 1) in vec3 aNormal;
+layout (location = 2) in vec2 aTexCoord;
+
+uniform mat4 model;
+uniform mat4 view;
+uniform mat4 projection;
+uniform bool isControlPoint;
+
+// Interpolators for the fragment shader
+out vec3 WorldPos;   // Position in world coordinates
+out vec3 Normal;     // Normal in world coordinates
+out vec2 TexCoord;   // Texture coordinates
+out vec3 finalColor; // Color for control points
+
+void main()
+{
+    // For the patch (Phong Shading)
+    if (!isControlPoint) {
+        WorldPos = vec3(model * vec4(aPos, 1.0));
+        // Transform normal using inverse transpose of the model matrix
+        Normal = mat3(transpose(inverse(model))) * aNormal;
+        TexCoord = aTexCoord;
+    } 
+    // For control points (Flat Shading)
+    else {
+        // We use aNormal here to pass the control point color (Loc 1)
+        finalColor = aNormal; 
+        gl_PointSize = 10.0;
+    }
+    
+    gl_Position = projection * view * model * vec4(aPos, 1.0);
+}
+)glsl";
+
+const char* G_FragmentShaderSource = R"glsl(
+#version 330 core
+in vec3 WorldPos;
+in vec3 Normal;
+in vec2 TexCoord;
+in vec3 finalColor; // Used only for control points
+out vec4 FragColor;
+
+uniform bool isControlPoint;
+
+// Uniforms for lighting
+uniform vec3 lightPos;   // Light source position (camera position)
+uniform vec3 viewPos;    // Viewer position (camera position)
+uniform sampler2D patchTexture; // Our texture
+
+// Material properties (Specular and Shininess)
+const vec3 G_SpecularColor = vec3(1.0, 1.0, 1.0); 
+const vec3 G_LightColor = vec3(1.0, 1.0, 1.0); 
+const float G_Shininess = 32.0;                 
+
+void main()
+{
+    if (isControlPoint) {
+        FragColor = vec4(finalColor, 1.0);
+        return;
+    }
+    
+    // Normalization and direction vectors
+    vec3 norm = normalize(Normal);
+    vec3 lightDir = normalize(lightPos - WorldPos); // Light vector L
+    vec3 viewDir = normalize(viewPos - WorldPos);   // View vector V
+
+    // 1. Ambient component
+    // Assuming Ambient Color (Ka) is 0.1, 0.1, 0.1
+    vec3 ambientColor = vec3(0.1, 0.1, 0.1); 
+    vec3 ambient = ambientColor * G_LightColor; 
+
+    // 2. Diffuse component
+    // Diffuse Color (Kd) is replaced by the texture color
+    vec3 textureColor = texture(patchTexture, TexCoord).rgb;
+    float diff = max(dot(norm, lightDir), 0.0);
+    vec3 diffuse = textureColor * G_LightColor * diff; // Kd * Il * max(N.L, 0)
+
+    // 3. Specular component
+    // Reflection vector R = reflect(-L, N)
+    vec3 reflectDir = reflect(-lightDir, norm);
+    float spec = pow(max(dot(viewDir, reflectDir), 0.0), G_Shininess);
+    vec3 specular = G_SpecularColor * G_LightColor * spec; // Ks * Il * pow(R.V, n)
+    
+    vec3 finalShadedColor = ambient + diffuse + specular;
+
+    // Final color output
+    FragColor = vec4(finalShadedColor, 1.0);
+}
+)glsl";
+
+
+// Cubic Bernstein basis polynomials B_k,3(t)
+float BernsteinPolynomial(int k, float t) {
+    switch (k) {
+    case 0: return (1.0f - t) * (1.0f - t) * (1.0f - t);
+    case 1: return 3.0f * t * (1.0f - t) * (1.0f - t);
+    case 2: return 3.0f * t * t * (1.0f - t);
+    case 3: return t * t * t;
+    default: return 0.0f;
+    }
+}
+
+// Iterative calculation of the point S(u, v) on the bicubic Bezier patch
+glm::vec3 CalculatePatchPoint(float u, float v) {
+    glm::vec3 point(0.0f);
+    for (int i = 0; i < 4; i++) { 
+        for (int j = 0; j < 4; j++) { 
+            float bu = BernsteinPolynomial(i, u);
+            float bv = BernsteinPolynomial(j, v);
+            point += bu * bv * G_ControlPoints[j][i];
+        }
+    }
+    return point;
+}
+
+// Calculates the tangent vector in the U direction (partial derivative dS/du)
+glm::vec3 CalculatePartialDerivativeU(float u, float v) {
+    glm::vec3 du(0.0f);
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            float bu_prime = 0.0f;
+            if (i == 0) bu_prime = -3.0f * (1.0f - u) * (1.0f - u);
+            else if (i == 1) bu_prime = 3.0f * (1.0f - u) * (1.0f - u) - 6.0f * u * (1.0f - u);
+            else if (i == 2) bu_prime = 6.0f * u * (1.0f - u) - 3.0f * u * u;
+            else if (i == 3) bu_prime = 3.0f * u * u;
+            float bv = BernsteinPolynomial(j, v);
+            du += bu_prime * bv * G_ControlPoints[j][i];
+        }
+    }
+    return du;
+}
+
+// Calculates the tangent vector in the V direction (partial derivative dS/dv)
+glm::vec3 CalculatePartialDerivativeV(float u, float v) {
+    glm::vec3 dv(0.0f);
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            float bu = BernsteinPolynomial(i, u);
+            float bv_prime = 0.0f;
+            if (j == 0) bv_prime = -3.0f * (1.0f - v) * (1.0f - v);
+            else if (j == 1) bv_prime = 3.0f * (1.0f - v) * (1.0f - v) - 6.0f * v * (1.0f - v);
+            else if (j == 2) bv_prime = 6.0f * v * (1.0f - v) - 3.0f * v * v;
+            else if (j == 3) bv_prime = 3.0f * v * v;
+            dv += bu * bv_prime * G_ControlPoints[j][i];
+        }
+    }
+    return dv;
+}
+
+// Calculates the surface normal N = normalize(dS/du x dS/dv)
+glm::vec3 CalculatePatchNormal(float u, float v) {
+    glm::vec3 du = CalculatePartialDerivativeU(u, v);
+    glm::vec3 dv = CalculatePartialDerivativeV(u, v);
+    return glm::normalize(glm::cross(du, dv));
+}
+
+// Compiles and links shaders
+unsigned int CompileShader(const char* vertexSource, const char* fragmentSource) {
+    int success;
+    char infoLog[512];
+
+    unsigned int vertex = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(vertex, 1, &vertexSource, NULL);
+    glCompileShader(vertex);
+    glGetShaderiv(vertex, GL_COMPILE_STATUS, &success);
+    if (!success) {
+        glGetShaderInfoLog(vertex, 512, NULL, infoLog);
+        std::cerr << "ERROR::SHADER::VERTEX::COMPILATION_FAILED\n" << infoLog << std::endl;
+    }
+
+    unsigned int fragment = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(fragment, 1, &fragmentSource, NULL);
+    glCompileShader(fragment);
+    glGetShaderiv(fragment, GL_COMPILE_STATUS, &success);
+    if (!success) {
+        glGetShaderInfoLog(fragment, 512, NULL, infoLog);
+        std::cerr << "ERROR::SHADER::FRAGMENT::COMPILATION_FAILED\n" << infoLog << std::endl;
+    }
+
+    unsigned int shaderProgram = glCreateProgram();
+    glAttachShader(shaderProgram, vertex);
+    glAttachShader(shaderProgram, fragment);
+    glLinkProgram(shaderProgram);
+    glGetProgramiv(shaderProgram, GL_LINK_STATUS, &success);
+    if (!success) {
+        glGetProgramInfoLog(shaderProgram, 512, NULL, infoLog);
+        std::cerr << "ERROR::SHADER::PROGRAM::LINKING_FAILED\n" << infoLog << std::endl;
+    }
+
+    glDeleteShader(vertex);
+    glDeleteShader(fragment);
+
+    return shaderProgram;
+}
+
+// Procedurally generates a checkerboard texture
+void GenerateCheckerboardTexture() {
+    std::vector<unsigned char> data(G_TEX_WIDTH * G_TEX_HEIGHT * 3);
+    int checkerSize = 8;
+
+    for (int y = 0; y < G_TEX_HEIGHT; y++) {
+        for (int x = 0; x < G_TEX_WIDTH; x++) {
+            bool darkSquare = ((x / checkerSize) % 2) == ((y / checkerSize) % 2);
+
+            unsigned char r, g, b;
+            if (darkSquare) {
+                r = 50; g = 100; b = 50; // Dark green
+            }
+            else {
+                r = 150; g = 200; b = 150; // Light green
+            }
+
+            int index = (y * G_TEX_WIDTH + x) * 3;
+            data[index] = r;
+            data[index + 1] = g;
+            data[index + 2] = b;
+        }
+    }
+
+    glGenTextures(1, &G_TextureID);
+    glBindTexture(GL_TEXTURE_2D, G_TextureID);
+
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, G_TEX_WIDTH, G_TEX_HEIGHT, 0, GL_RGB, GL_UNSIGNED_BYTE, data.data());
+    glGenerateMipmap(GL_TEXTURE_2D);
+
+    glBindTexture(GL_TEXTURE_2D, 0); 
+}
+
+
+// Generates patch vertices, normals, and texture coordinates
+void GeneratePatch() {
+    G_PatchData.clear();
+
+    float step = 1.0f / G_TessellationN;
+
+    struct PatchVertex {
+        glm::vec3 pos;
+        glm::vec3 normal;
+        glm::vec2 uv;
+    };
+
+    std::vector<std::vector<PatchVertex>> patchGrid(G_TessellationN + 1, std::vector<PatchVertex>(G_TessellationN + 1));
+
+    for (int i = 0; i <= G_TessellationN; ++i) { 
+        float u = i * step;
+        for (int j = 0; j <= G_TessellationN; ++j) { 
+            float v = j * step;
+
+            PatchVertex vtx;
+            vtx.pos = CalculatePatchPoint(u, v);
+            vtx.uv = glm::vec2(u, v);
+            vtx.normal = CalculatePatchNormal(u, v);
+
+            patchGrid[i][j] = vtx;
+        }
+    }
+
+    for (int i = 0; i < G_TessellationN; ++i) {
+        for (int j = 0; j < G_TessellationN; ++j) {
+
+            PatchVertex v0 = patchGrid[i][j];
+            PatchVertex v1 = patchGrid[i + 1][j];
+            PatchVertex v2 = patchGrid[i][j + 1];
+            PatchVertex v3 = patchGrid[i + 1][j + 1];
+
+            // Triangle 1: (v0, v1, v2)
+            for (PatchVertex v : { v0, v1, v2 }) {
+                G_PatchData.push_back(v.pos.x); G_PatchData.push_back(v.pos.y); G_PatchData.push_back(v.pos.z);      
+                G_PatchData.push_back(v.normal.x); G_PatchData.push_back(v.normal.y); G_PatchData.push_back(v.normal.z); 
+                G_PatchData.push_back(v.uv.x); G_PatchData.push_back(v.uv.y);                                       
+            }
+
+            // Triangle 2: (v1, v3, v2)
+            for (PatchVertex v : { v1, v3, v2 }) {
+                G_PatchData.push_back(v.pos.x); G_PatchData.push_back(v.pos.y); G_PatchData.push_back(v.pos.z);      
+                G_PatchData.push_back(v.normal.x); G_PatchData.push_back(v.normal.y); G_PatchData.push_back(v.normal.z); 
+                G_PatchData.push_back(v.uv.x); G_PatchData.push_back(v.uv.y);                                      
+            }
+        }
+    }
+
+    glBindBuffer(GL_ARRAY_BUFFER, G_PatchVBO);
+    glBufferData(GL_ARRAY_BUFFER, G_PatchData.size() * sizeof(float), G_PatchData.data(), GL_DYNAMIC_DRAW);
+}
+
+// Generates data for control points (Position + Color)
+void GenerateControlPoints() {
+    G_ControlPointsData.clear();
+    for (int j = 0; j < 4; ++j) {
+        for (int i = 0; i < 4; ++i) {
+            glm::vec3 p = G_ControlPoints[j][i];
+            glm::vec3 color = (j * 4 + i == G_SelectedPointIndex) ? glm::vec3(1.0f, 0.0f, 0.0f) : glm::vec3(1.0f, 1.0f, 0.0f);
+
+            G_ControlPointsData.push_back(p.x); G_ControlPointsData.push_back(p.y); G_ControlPointsData.push_back(p.z);
+            G_ControlPointsData.push_back(color.x); G_ControlPointsData.push_back(color.y); G_ControlPointsData.push_back(color.z);
+        }
+    }
+
+    glBindBuffer(GL_ARRAY_BUFFER, G_ControlPointsVBO);
+    glBufferData(GL_ARRAY_BUFFER, G_ControlPointsData.size() * sizeof(float), G_ControlPointsData.data(), GL_DYNAMIC_DRAW);
+}
+
+
+// Updates camera position using spherical coordinates
+void UpdateCamera() {
+    G_CameraPos.x = G_CameraTarget.x + G_CameraRadius * cos(G_CameraAngleY) * cos(G_CameraAngleX);
+    G_CameraPos.y = G_CameraTarget.y + G_CameraRadius * sin(G_CameraAngleX);
+    G_CameraPos.z = G_CameraTarget.z + G_CameraRadius * sin(G_CameraAngleY) * cos(G_CameraAngleX);
+}
+
+// Setup OpenGL VAOs and VBOs (Attribute pointers updated for the patch)
+void SetupOpenGLObjects() {
+    G_ShaderID = CompileShader(G_VertexShaderSource, G_FragmentShaderSource);
+
+    glGenVertexArrays(1, &G_PatchVAO);
+    glGenBuffers(1, &G_PatchVBO);
+    glBindVertexArray(G_PatchVAO);
+    glBindBuffer(GL_ARRAY_BUFFER, G_PatchVBO);
+
+    int stride = 8 * sizeof(float); 
+
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (void*)0);
+    glEnableVertexAttribArray(0);
+
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, (void*)(3 * sizeof(float)));
+    glEnableVertexAttribArray(1);
+
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride, (void*)(6 * sizeof(float)));
+    glEnableVertexAttribArray(2);
+
+    glBindVertexArray(0);
+
+    glGenVertexArrays(1, &G_ControlPointsVAO);
+    glGenBuffers(1, &G_ControlPointsVBO);
+    glBindVertexArray(G_ControlPointsVAO);
+    glBindBuffer(GL_ARRAY_BUFFER, G_ControlPointsVBO);
+    
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(0);
+   
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)(3 * sizeof(float)));
+    glEnableVertexAttribArray(1);
+    glBindVertexArray(0);
+
+   
+    glGenVertexArrays(1, &G_AxesVAO);
+    unsigned int axesVBO;
+    glGenBuffers(1, &axesVBO);
+    float axes[] = {
+        0.0f, 0.0f, 0.0f,  1.0f, 0.0f, 0.0f,
+        2.0f, 0.0f, 0.0f,  1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,
+        0.0f, 2.0f, 0.0f,  0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f,  0.0f, 0.0f, 1.0f,
+        0.0f, 0.0f, 2.0f,  0.0f, 0.0f, 1.0f
+    };
+    glBindVertexArray(G_AxesVAO);
+    glBindBuffer(GL_ARRAY_BUFFER, axesVBO);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(axes), axes, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)(3 * sizeof(float)));
+    glEnableVertexAttribArray(1);
+    glBindVertexArray(0);
+    glDeleteBuffers(1, &axesVBO);
+}
+
+
+// Keyboard input processing
+void KeyCallback(GLFWwindow* window, int key, int scancode, int action, int mods) {
+    if (action != GLFW_PRESS) return;
+
+    // Reset camera 
+    if (key == GLFW_KEY_R) {
+        G_CameraRadius = 6.0f;
+        G_CameraAngleX = glm::radians(-30.0f);
+        G_CameraAngleY = glm::radians(45.0f);
+        UpdateCamera();
+        std::cout << "Camera view reset." << std::endl;
+        return;
+    }
+
+    // Change Resolution N (+/-) (Requires GeneratePatch call)
+    if (key == GLFW_KEY_EQUAL || key == GLFW_KEY_KP_ADD) {
+        G_TessellationN = glm::min(G_TessellationN + 1, 60);
+        std::cout << "Resolution N: " << G_TessellationN << std::endl;
+        GeneratePatch();
+        return;
+    }
+    if (key == GLFW_KEY_MINUS || key == GLFW_KEY_KP_SUBTRACT) {
+        G_TessellationN = glm::max(G_TessellationN - 1, 5);
+        std::cout << "Resolution N: " << G_TessellationN << std::endl;
+        GeneratePatch();
+        return;
+    }
+
+    // Select Control Point
+    int newIndex = -1;
+    if (key >= GLFW_KEY_0 && key <= GLFW_KEY_9) newIndex = key - GLFW_KEY_0;
+    else if (key == GLFW_KEY_Q) newIndex = 10;
+    else if (key == GLFW_KEY_W) newIndex = 11;
+    else if (key == GLFW_KEY_E) newIndex = 12;
+    else if (key == GLFW_KEY_A) newIndex = 13;
+    else if (key == GLFW_KEY_S) newIndex = 14;
+    else if (key == GLFW_KEY_D) newIndex = 15;
+
+    if (newIndex >= 0 && newIndex <= 15) {
+        G_SelectedPointIndex = newIndex;
+        std::cout << "Selected Control Point: P_" << G_SelectedPointIndex / 4 << "," << G_SelectedPointIndex % 4 << std::endl;
+        GenerateControlPoints();
+        return;
+    }
+
+    glm::vec3* p = &G_ControlPoints[G_SelectedPointIndex / 4][G_SelectedPointIndex % 4];
+    bool pointMoved = false;
+
+    
+    if (key == GLFW_KEY_T) { p->x += G_CameraSpeed; pointMoved = true; }
+    else if (key == GLFW_KEY_G) { p->x -= G_CameraSpeed; pointMoved = true; }
+   
+    else if (key == GLFW_KEY_Y) { p->y += G_CameraSpeed; pointMoved = true; }
+    else if (key == GLFW_KEY_H) { p->y -= G_CameraSpeed; pointMoved = true; }
+    
+    else if (key == GLFW_KEY_U) { p->z += G_CameraSpeed; pointMoved = true; }
+    else if (key == GLFW_KEY_J) { p->z -= G_CameraSpeed; pointMoved = true; }
+
+    if (pointMoved) {
+        GeneratePatch();
+        GenerateControlPoints();
+        std::cout << "Moved P_" << G_SelectedPointIndex / 4 << "," << G_SelectedPointIndex % 4
+            << " to (" << p->x << ", " << p->y << ", " << p->z << ")" << std::endl;
+    }
+}
+
+// Mouse input for camera rotation 
+void MouseCallback(GLFWwindow* window, double xpos, double ypos) {
+    if (G_FirstMouse) {
+        G_LastX = xpos;
+        G_LastY = ypos;
+        G_FirstMouse = false;
+    }
+
+    if (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS) {
+        float xoffset = (float)(xpos - G_LastX);
+        float yoffset = (float)(G_LastY - ypos);
+
+        G_CameraAngleY += xoffset * G_Sensitivity;
+        G_CameraAngleX += yoffset * G_Sensitivity;
+
+        G_CameraAngleX = glm::clamp(G_CameraAngleX, glm::radians(-89.0f), glm::radians(89.0f));
+
+        UpdateCamera();
+    }
+
+    G_LastX = xpos;
+    G_LastY = ypos;
+}
+
+// Scroll input for camera zoom/scaling 
+void ScrollCallback(GLFWwindow* window, double xoffset, double yoffset) {
+    G_CameraRadius -= (float)yoffset;
+    G_CameraRadius = glm::clamp(G_CameraRadius, 1.0f, 20.0f);
+    UpdateCamera();
+}
+
+
+int main() {
+    if (!glfwInit()) {
+        std::cerr << "Failed to initialize GLFW" << std::endl;
+        return -1;
+    }
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+
+    GLFWwindow* window = glfwCreateWindow(1280, 720, "Part 2", NULL, NULL);
+    if (window == NULL) {
+        std::cerr << "Failed to create GLFW window" << std::endl;
+        glfwTerminate();
+        return -1;
+    }
+    glfwMakeContextCurrent(window);
+    if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
+        std::cerr << "Failed to initialize GLAD" << std::endl;
+        return -1;
+    }
+
+    GenerateCheckerboardTexture();
+
+    glViewport(0, 0, 1280, 720);
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_PROGRAM_POINT_SIZE);
+
+    glfwSetKeyCallback(window, KeyCallback);
+    glfwSetCursorPosCallback(window, MouseCallback);
+    glfwSetScrollCallback(window, ScrollCallback);
+
+    SetupOpenGLObjects();
+
+    UpdateCamera();
+    GeneratePatch();
+    GenerateControlPoints();
+
+    std::cout << "Controls: 0-9, QWEASD points  | Z/X point movement | -/= resolution N | R reset\n";
+
+    while (!glfwWindowShouldClose(window)) {
+        glClearColor(0.1f, 0.1f, 0.1f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        glUseProgram(G_ShaderID);
+
+        glm::mat4 projection = glm::perspective(glm::radians(45.0f), 1280.0f / 720.0f, 0.1f, 100.0f);
+        glm::mat4 view = glm::lookAt(G_CameraPos, G_CameraTarget, glm::vec3(0.0f, 1.0f, 0.0f));
+        glm::mat4 model = glm::mat4(1.0f);
+
+        glUniformMatrix4fv(glGetUniformLocation(G_ShaderID, "projection"), 1, GL_FALSE, glm::value_ptr(projection));
+        glUniformMatrix4fv(glGetUniformLocation(G_ShaderID, "view"), 1, GL_FALSE, glm::value_ptr(view));
+        glUniformMatrix4fv(glGetUniformLocation(G_ShaderID, "model"), 1, GL_FALSE, glm::value_ptr(model));
+
+        glUniform3fv(glGetUniformLocation(G_ShaderID, "lightPos"), 1, glm::value_ptr(G_CameraPos));
+        glUniform3fv(glGetUniformLocation(G_ShaderID, "viewPos"), 1, glm::value_ptr(G_CameraPos));
+
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, G_TextureID);
+        glUniform1i(glGetUniformLocation(G_ShaderID, "patchTexture"), 0);
+
+        glUniform1i(glGetUniformLocation(G_ShaderID, "isControlPoint"), 0);
+        glBindVertexArray(G_PatchVAO);
+        glDrawArrays(GL_TRIANGLES, 0, G_PatchData.size() / 8);
+        glBindVertexArray(0);
+        glBindTexture(GL_TEXTURE_2D, 0); 
+
+        glUniform1i(glGetUniformLocation(G_ShaderID, "isControlPoint"), 0);
+        glBindVertexArray(G_AxesVAO);
+        glDrawArrays(GL_LINES, 0, 6);
+        glBindVertexArray(0);
+
+        glUniform1i(glGetUniformLocation(G_ShaderID, "isControlPoint"), 1);
+        glBindVertexArray(G_ControlPointsVAO);
+        glDrawArrays(GL_POINTS, 0, G_ControlPointsData.size() / 6);
+        glBindVertexArray(0);
+
+        glfwSwapBuffers(window);
+        glfwPollEvents();
+    }
+
+    glDeleteVertexArrays(1, &G_PatchVAO);
+    glDeleteBuffers(1, &G_PatchVBO);
+    glDeleteTextures(1, &G_TextureID);
+    glDeleteProgram(G_ShaderID);
+    glfwTerminate();
+    return 0;
+}

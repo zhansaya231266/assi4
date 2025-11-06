@@ -1,0 +1,336 @@
+#include <iostream>
+#include <vector>
+#include <cmath>
+#include <algorithm>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <glad/glad.h>
+#include <GLFW/glfw3.h>
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
+
+// OpenGL IDs
+unsigned int G_SMFModelVAO, G_SMFModelVBO;
+unsigned int G_ShaderID;
+unsigned int G_AxesVAO;
+
+// SMF Model Data
+std::vector<float> G_ModelData;
+int G_VertexCount = 0; 
+
+// Camera 
+glm::vec3 G_CameraPos = glm::vec3(4.0f, 3.0f, 5.0f);
+glm::vec3 G_CameraTarget = glm::vec3(0.0f, 0.0f, 0.0f);
+float G_CameraRadius = 6.0f;
+float G_CameraAngleX = glm::radians(-30.0f);
+float G_CameraAngleY = glm::radians(45.0f);
+float G_CameraSpeed = 0.05f;
+float G_Sensitivity = 0.01f;
+double G_LastX, G_LastY;
+bool G_FirstMouse = true;
+
+//shaders
+const char* G_VertexShaderSource = R"glsl(
+#version 330 core
+layout (location = 0) in vec3 aPos;
+layout (location = 1) in vec3 aNormal;
+
+uniform mat4 model;
+uniform mat4 view;
+uniform mat4 projection;
+
+out vec3 WorldPos;   
+out vec3 Normal;     
+
+void main()
+{
+    WorldPos = vec3(model * vec4(aPos, 1.0));
+    Normal = mat3(transpose(inverse(model))) * aNormal;
+    
+    gl_Position = projection * view * model * vec4(aPos, 1.0);
+}
+)glsl";
+
+const char* G_FragmentShaderSource = R"glsl(
+#version 330 core
+in vec3 WorldPos;
+in vec3 Normal;
+out vec4 FragColor;
+
+uniform vec3 lightPos;   
+uniform vec3 viewPos;    
+
+const vec3 G_SpecularColor = vec3(1.0, 1.0, 1.0); 
+const vec3 G_LightColor = vec3(1.0, 1.0, 1.0); 
+const float G_Shininess = 32.0;                 
+
+vec3 Calculate3DTextureColor(vec3 pos)
+{
+    pos *= 0.8; 
+
+    float turbulence = abs(
+        sin(pos.x * 2.0) + 
+        sin(pos.y * 3.0) + 
+        sin(pos.z * 5.0)
+    ) * 0.25;
+
+    float pattern = fract(pos.y * 0.5 + pos.x * 0.3 + turbulence * 4.0);
+    
+    vec3 colorA = vec3(0.1, 0.2, 0.5); // Dark Blue/Grey
+    vec3 colorB = vec3(0.8, 0.9, 1.0); // Light Blue/White
+
+    return mix(colorA, colorB, pattern);
+}
+
+void main()
+{
+    vec3 textureColor = Calculate3DTextureColor(WorldPos);
+
+    vec3 norm = normalize(Normal);
+    vec3 lightDir = normalize(lightPos - WorldPos); 
+    vec3 viewDir = normalize(viewPos - WorldPos);   
+
+    vec3 ambientColor = vec3(0.1, 0.1, 0.1); 
+    vec3 ambient = ambientColor * G_LightColor; 
+
+    float diff = max(dot(norm, lightDir), 0.0);
+    vec3 diffuse = textureColor * G_LightColor * diff; 
+
+    vec3 reflectDir = reflect(-lightDir, norm);
+    float spec = pow(max(dot(viewDir, reflectDir), 0.0), G_Shininess);
+    vec3 specular = G_SpecularColor * G_LightColor * spec; 
+    
+    vec3 finalShadedColor = ambient + diffuse + specular;
+
+    FragColor = vec4(finalShadedColor, 1.0);
+}
+)glsl";
+
+
+// Function to compile and link shaders 
+unsigned int CompileShader(const char* vertexSource, const char* fragmentSource) {
+    int success;
+    char infoLog[512];
+    unsigned int vertex = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(vertex, 1, &vertexSource, NULL);
+    glCompileShader(vertex);
+    glGetShaderiv(vertex, GL_COMPILE_STATUS, &success);
+    if (!success) {
+        glGetShaderInfoLog(vertex, 512, NULL, infoLog);
+        std::cerr << "ERROR::SHADER::VERTEX::COMPILATION_FAILED\n" << infoLog << std::endl;
+    }
+    unsigned int fragment = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(fragment, 1, &fragmentSource, NULL);
+    glCompileShader(fragment);
+    glGetShaderiv(fragment, GL_COMPILE_STATUS, &success);
+    if (!success) {
+        glGetShaderInfoLog(fragment, 512, NULL, infoLog);
+        std::cerr << "ERROR::SHADER::FRAGMENT::COMPILATION_FAILED\n" << infoLog << std::endl;
+    }
+    unsigned int shaderProgram = glCreateProgram();
+    glAttachShader(shaderProgram, vertex);
+    glAttachShader(shaderProgram, fragment);
+    glLinkProgram(shaderProgram);
+    glGetProgramiv(shaderProgram, GL_LINK_STATUS, &success);
+    if (!success) {
+        glGetProgramInfoLog(shaderProgram, 512, NULL, infoLog);
+        std::cerr << "ERROR::SHADER::PROGRAM::LINKING_FAILED\n" << infoLog << std::endl;
+    }
+    glDeleteShader(vertex);
+    glDeleteShader(fragment);
+    return shaderProgram;
+}
+
+void UpdateCamera() {
+    G_CameraPos.x = G_CameraTarget.x + G_CameraRadius * cos(G_CameraAngleY) * cos(G_CameraAngleX);
+    G_CameraPos.y = G_CameraTarget.y + G_CameraRadius * sin(G_CameraAngleX);
+    G_CameraPos.z = G_CameraTarget.z + G_CameraRadius * sin(G_CameraAngleY) * cos(G_CameraAngleX);
+}
+
+// Placeholder for the actual model loading
+void LoadSMFModel() {
+    
+    std::cout << "Loading Placeholder Cube Model..." << std::endl;
+
+    G_ModelData = {
+        0.5f,  0.5f,  0.5f,  0.0f, 0.0f, 1.0f,
+        -0.5f,  0.5f,  0.5f,  0.0f, 0.0f, 1.0f,
+        -0.5f, -0.5f,  0.5f,  0.0f, 0.0f, 1.0f,
+
+        0.5f,  0.5f,  0.5f,  0.0f, 0.0f, 1.0f,
+        -0.5f, -0.5f,  0.5f,  0.0f, 0.0f, 1.0f,
+        0.5f, -0.5f,  0.5f,  0.0f, 0.0f, 1.0f,
+
+        0.5f,  0.5f,  0.5f,  0.0f, 0.0f, 1.0f,
+        -0.5f, -0.5f,  0.5f,  0.0f, 0.0f, 1.0f,
+        0.5f, -0.5f,  0.5f,  0.0f, 0.0f, 1.0f
+    };
+
+    G_VertexCount = 36;
+
+    // Load data into VBO
+    glBindBuffer(GL_ARRAY_BUFFER, G_SMFModelVBO);
+    glBufferData(GL_ARRAY_BUFFER, G_VertexCount * 6 * sizeof(float), G_ModelData.data(), GL_STATIC_DRAW);
+}
+
+// Setup OpenGL VAOs and VBOs 
+void SetupOpenGLObjects() {
+    G_ShaderID = CompileShader(G_VertexShaderSource, G_FragmentShaderSource);
+
+    glGenVertexArrays(1, &G_SMFModelVAO);
+    glGenBuffers(1, &G_SMFModelVBO);
+    glBindVertexArray(G_SMFModelVAO);
+    glBindBuffer(GL_ARRAY_BUFFER, G_SMFModelVBO);
+
+    int stride = 6 * sizeof(float); 
+
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (void*)0);
+    glEnableVertexAttribArray(0);
+  
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, (void*)(3 * sizeof(float)));
+    glEnableVertexAttribArray(1);
+
+    glBindVertexArray(0);
+
+    glGenVertexArrays(1, &G_AxesVAO);
+    unsigned int axesVBO;
+    glGenBuffers(1, &axesVBO);
+    float axes[] = {
+        0.0f, 0.0f, 0.0f,  1.0f, 0.0f, 0.0f,
+        2.0f, 0.0f, 0.0f,  1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,
+        0.0f, 2.0f, 0.0f,  0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f,  0.0f, 0.0f, 1.0f,
+        0.0f, 0.0f, 2.0f,  0.0f, 0.0f, 1.0f
+    };
+    glBindVertexArray(G_AxesVAO);
+    glBindBuffer(GL_ARRAY_BUFFER, axesVBO);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(axes), axes, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)(3 * sizeof(float)));
+    glEnableVertexAttribArray(1);
+    glBindVertexArray(0);
+    glDeleteBuffers(1, &axesVBO);
+}
+
+// Keyboard input processing
+void KeyCallback(GLFWwindow* window, int key, int scancode, int action, int mods) {
+    if (action != GLFW_PRESS) return;
+
+    // Reset camera
+    if (key == GLFW_KEY_R) {
+        G_CameraRadius = 6.0f;
+        G_CameraAngleX = glm::radians(-30.0f);
+        G_CameraAngleY = glm::radians(45.0f);
+        UpdateCamera();
+        std::cout << "Camera view reset." << std::endl;
+        return;
+    }
+}
+
+// Mouse input for camera rotation
+void MouseCallback(GLFWwindow* window, double xpos, double ypos) {
+    if (G_FirstMouse) {
+        G_LastX = xpos;
+        G_LastY = ypos;
+        G_FirstMouse = false;
+    }
+
+    if (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS) {
+        float xoffset = (float)(xpos - G_LastX);
+        float yoffset = (float)(G_LastY - ypos);
+
+        G_CameraAngleY += xoffset * G_Sensitivity;
+        G_CameraAngleX += yoffset * G_Sensitivity;
+
+        G_CameraAngleX = glm::clamp(G_CameraAngleX, glm::radians(-89.0f), glm::radians(89.0f));
+
+        UpdateCamera();
+    }
+
+    G_LastX = xpos;
+    G_LastY = ypos;
+}
+
+// Scroll input for camera zoom/scaling
+void ScrollCallback(GLFWwindow* window, double xoffset, double yoffset) {
+    G_CameraRadius -= (float)yoffset;
+    G_CameraRadius = glm::clamp(G_CameraRadius, 1.0f, 20.0f);
+    UpdateCamera();
+}
+
+
+int main() {
+    if (!glfwInit()) {
+        std::cerr << "Failed to initialize GLFW" << std::endl;
+        return -1;
+    }
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+
+    GLFWwindow* window = glfwCreateWindow(1280, 720, "Part 3", NULL, NULL);
+    if (window == NULL) {
+        std::cerr << "Failed to create GLFW window" << std::endl;
+        glfwTerminate();
+        return -1;
+    }
+    glfwMakeContextCurrent(window);
+    if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
+        std::cerr << "Failed to initialize GLAD" << std::endl;
+        return -1;
+    }
+
+    glViewport(0, 0, 1280, 720);
+    glEnable(GL_DEPTH_TEST);
+
+    glfwSetKeyCallback(window, KeyCallback);
+    glfwSetCursorPosCallback(window, MouseCallback);
+    glfwSetScrollCallback(window, ScrollCallback);
+
+    SetupOpenGLObjects();
+    UpdateCamera();
+    
+    LoadSMFModel();
+
+    std::cout << "Controls: LEFT MOUSE BUTTON rotation | SCROLL WHEEL zoom in/out | R reset\n";
+
+    while (!glfwWindowShouldClose(window)) {
+        glClearColor(0.1f, 0.1f, 0.1f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        glUseProgram(G_ShaderID);
+
+        glm::mat4 projection = glm::perspective(glm::radians(45.0f), 1280.0f / 720.0f, 0.1f, 100.0f);
+        glm::mat4 view = glm::lookAt(G_CameraPos, G_CameraTarget, glm::vec3(0.0f, 1.0f, 0.0f));
+        glm::mat4 model = glm::mat4(1.0f); 
+
+        glUniformMatrix4fv(glGetUniformLocation(G_ShaderID, "projection"), 1, GL_FALSE, glm::value_ptr(projection));
+        glUniformMatrix4fv(glGetUniformLocation(G_ShaderID, "view"), 1, GL_FALSE, glm::value_ptr(view));
+        glUniformMatrix4fv(glGetUniformLocation(G_ShaderID, "model"), 1, GL_FALSE, glm::value_ptr(model));
+
+        glUniform3fv(glGetUniformLocation(G_ShaderID, "lightPos"), 1, glm::value_ptr(G_CameraPos));
+        glUniform3fv(glGetUniformLocation(G_ShaderID, "viewPos"), 1, glm::value_ptr(G_CameraPos));
+
+        glBindVertexArray(G_SMFModelVAO);
+        glDrawArrays(GL_TRIANGLES, 0, G_VertexCount);
+        glBindVertexArray(0);
+
+        glUseProgram(G_ShaderID); 
+        glBindVertexArray(G_AxesVAO);
+        glDrawArrays(GL_LINES, 0, 6);
+        glBindVertexArray(0);
+
+        glfwSwapBuffers(window);
+        glfwPollEvents();
+    }
+
+    glDeleteVertexArrays(1, &G_SMFModelVAO);
+    glDeleteBuffers(1, &G_SMFModelVBO);
+    glDeleteProgram(G_ShaderID);
+    glfwTerminate();
+    return 0;
+}
